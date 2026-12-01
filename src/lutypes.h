@@ -37,15 +37,16 @@
 #define LU_USE_SELECT 1
 #endif
 
-#ifdef _DEBUG
-#define LULOG(...)
-#define LUERR(...)
-#else
-#define LULOG(...)
-#define LUERR(...)
+#if defined(LU_USE_SELECT) && !defined(_WIN32)
+#include <sys/select.h>
 #endif
 
 void lulog(const char *header, const char *file, const char *func, int pos, const char *fmt, ...);
+
+#define LULOG(...) lulog("LULOG", __FILE__, __FUNCTION__, __LINE__, __VA_ARGS__)
+#define LUERR(...) lulog("LUERR", __FILE__, __FUNCTION__, __LINE__, __VA_ARGS__)
+
+uint64_t lu_now_ms();
 
 #if defined(_WIN32)
 typedef SOCKET socket_t;

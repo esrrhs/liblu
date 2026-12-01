@@ -56,10 +56,17 @@ Debug：
 ./build.sh Debug
 ```
 
+AddressSanitizer + UndefinedBehaviorSanitizer：
+
+```bash
+./build.sh Sanitizer
+```
+
 产物在 `build/bin/`：
 
 * `liblu.a` — 静态库
 * `lu_test` — 示例 + smoke 测试
+* `lu_protocol_test` — 帧解析、重同步与重连测试
 
 ## 快速开始
 
@@ -100,6 +107,7 @@ sendlu(l, buffer, size, connid); // client 模式下 connid 可忽略
 ./build/bin/lu_test server
 ./build/bin/lu_test client
 ./build/bin/lu_test smoke
+./build/bin/lu_protocol_test
 ```
 
 默认地址：`127.0.0.1:8888`（见 [`include/lu.h`](include/lu.h) 中的 `luconfig`）。
@@ -109,21 +117,33 @@ sendlu(l, buffer, size, connid); // client 模式下 connid 可忽略
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | magic | `uint8` | `0xCC` |
-| size | `uint32` | payload 长度 |
+| size | `uint32` | payload 长度，**网络字节序**（大端） |
 | payload | `bytes` | 应用数据（原样转发） |
+
+`recvbuff` 与 `sendbuff` 都必须至少为 `maxpacketlen + 5`（包头长度），否则 `newlu` 失败。
+
+在使用 **select** 的平台（macOS / Windows）上，`maxconnnum + 1`（连接数加监听套接字）不能超过 `FD_SETSIZE`，否则 `newlu` 失败。默认 `maxconnnum` 为 1000，在 macOS 上通常可以（`FD_SETSIZE` 多为 1024），但在 Windows 上需要调小（`FD_SETSIZE` 经常是 64）。
 
 ## API 一览
 
 | API | 作用 |
 |-----|------|
-| `inilu()` | 平台 socket 初始化（Windows 上 Winsock） |
+| `inilu()` | 平台 socket 初始化（Windows 上 Winsock）。会识别 `LIBLU_LOG`。 |
 | `newlu(luconfig*)` | 创建 server / client |
 | `ticklu(lu*)` | 驱动 accept / 读写 / 重连 |
 | `sendlu(lu*, buf, size, connid)` | 组帧入队 |
 | `dellu(lu*)` | 销毁 |
+| `setlulog(int)` | 打开（`1`）或关闭（`0`）写入 `liblu.log` 的日志，默认关闭 |
 | `getlu_userdata` / `getlu_conn_userdata` | 宿主 userdata |
 
 公共头文件：[`include/lu.h`](include/lu.h)。
+
+## 客户端重连与 linger
+
+* TCP 客户端连接始终先设为非阻塞，并在 `ticklu` 的可写事件中完成，避免重连失败卡住游戏主循环。
+* 关闭或重连时会清空收发缓冲，半包和未发送数据不会带到新连接上。
+* 重连使用指数退避（`reconnect_backoff_min_ms` 默认 50，上限 `reconnect_backoff_max_ms` 默认 2000）。关闭回调只负责安排重试，真正的重连由 `ticklu` 在延迟后再做，同一 tick 不会重连两次。
+* 默认 `linger = 0` 不设置 `SO_LINGER`，使用正常的优雅关闭。将 `linger` 设为大于 0 才会启用 `SO_LINGER`（超时单位为秒）。
 
 ## 许可
 

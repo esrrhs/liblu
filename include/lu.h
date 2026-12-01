@@ -54,7 +54,7 @@ struct luconfig {
     luconfig()
         : lum(&malloc), luf(&free), type(lut_tcpserver), port(8888), maxconnnum(1000), backlog(128), linger(0), iskeepalive(true), keepidle(60), keepinterval(5), keepcount(3), isnonblocking(true),
           isnodelay(true), sendbuff(1024 * 1024), recvbuff(1024 * 1024), socket_sendbuff(1024 * 256), socket_recvbuff(1024 * 256), waittimeout(1), cco(0), ccrp(0), ccc(0),
-          maxrecvpacket_perframe(10000), maxpacketlen(100 * 1024) {
+          maxrecvpacket_perframe(10000), maxpacketlen(100 * 1024), reconnect_backoff_min_ms(50), reconnect_backoff_max_ms(2000) {
         strcpy(ip, "127.0.0.1");
         memset(&userdata, 0, sizeof(userdata));
     }
@@ -83,10 +83,16 @@ struct luconfig {
     cb_conn_close ccc;
     int32_t maxrecvpacket_perframe;
     uint32_t maxpacketlen;
+    int reconnect_backoff_min_ms;
+    int reconnect_backoff_max_ms;
     luuserdata userdata;
 };
 
 LU_API void inilu();
+
+// Enable or disable library file logging (writes liblu.log). Default is off.
+// Also enabled when the LIBLU_LOG environment variable is set to a non-zero value.
+LU_API void setlulog(int enabled);
 
 LU_API lu *newlu(luconfig *cfg = 0);
 LU_API void dellu(lu *l);

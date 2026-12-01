@@ -56,10 +56,17 @@ Debug:
 ./build.sh Debug
 ```
 
+AddressSanitizer + UndefinedBehaviorSanitizer:
+
+```bash
+./build.sh Sanitizer
+```
+
 Artifacts in `build/bin/`:
 
 * `liblu.a` — static library
 * `lu_test` — example + smoke test
+* `lu_protocol_test` — framing, resync, and reconnect tests
 
 ## Quick Start
 
@@ -100,6 +107,7 @@ sendlu(l, buffer, size, connid); // connid ignored in client mode
 ./build/bin/lu_test server
 ./build/bin/lu_test client
 ./build/bin/lu_test smoke
+./build/bin/lu_protocol_test
 ```
 
 Default address: `127.0.0.1:8888` (see `luconfig` in [`include/lu.h`](include/lu.h)).
@@ -111,21 +119,33 @@ Each packet on the wire:
 | Field | Type | Notes |
 |-------|------|-------|
 | magic | `uint8` | `0xCC` |
-| size | `uint32` | payload length |
+| size | `uint32` | payload length, **network byte order** (big-endian) |
 | payload | `bytes` | opaque application data |
+
+`recvbuff` and `sendbuff` must each be at least `maxpacketlen + 5` (header size), or `newlu` fails.
+
+On platforms that use **select** (macOS / Windows), `maxconnnum + 1` (connections plus the listen socket) must not exceed `FD_SETSIZE`, or `newlu` fails. The default `maxconnnum` of 1000 is fine on macOS (`FD_SETSIZE` is typically 1024) but must be lowered on Windows, where `FD_SETSIZE` is often 64.
 
 ## API sketch
 
 | API | Role |
 |-----|------|
-| `inilu()` | Platform socket init (Winsock on Windows) |
+| `inilu()` | Platform socket init (Winsock on Windows). Honors `LIBLU_LOG`. |
 | `newlu(luconfig*)` | Create server or client |
 | `ticklu(lu*)` | Drive accept / read / write / reconnect |
 | `sendlu(lu*, buf, size, connid)` | Frame and enqueue |
 | `dellu(lu*)` | Tear down |
+| `setlulog(int)` | Enable (`1`) or disable (`0`) file logging to `liblu.log`. Default is off. |
 | `getlu_userdata` / `getlu_conn_userdata` | Host userdata |
 
 Public header: [`include/lu.h`](include/lu.h).
+
+## Client reconnect and linger
+
+* TCP client connect is always started in nonblocking mode and completed on the writable `ticklu` path, so a failed reconnect cannot stall the game loop.
+* On close or reconnect the send and receive buffers are cleared; leftover half-packets and unsent data are not carried onto the new connection.
+* Reconnect uses exponential backoff (`reconnect_backoff_min_ms`, default 50; capped by `reconnect_backoff_max_ms`, default 2000). Close handling only schedules a retry; `ticklu` performs it after the delay, so the same tick will not reconnect twice.
+* `linger = 0` (the default) leaves `SO_LINGER` unset and uses a graceful close. Set `linger > 0` to enable `SO_LINGER` with that timeout in seconds.
 
 ## License
 

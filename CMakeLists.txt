@@ -12,6 +12,16 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 option(LIBLU_BUILD_TESTS "Build example / smoke test binary" ON)
 option(LIBLU_USE_GPERFTOOLS "Link gperftools profiler into the test binary" OFF)
+option(LIBLU_ENABLE_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+if(LIBLU_ENABLE_SANITIZERS)
+    if(MSVC)
+        message(WARNING "LIBLU_ENABLE_SANITIZERS is not supported with MSVC")
+    else()
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    endif()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -45,6 +55,11 @@ if(LIBLU_BUILD_TESTS)
     add_test(
         NAME lu_smoke
         COMMAND $<TARGET_FILE:lu_test> smoke
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    add_test(
+        NAME lu_protocol
+        COMMAND $<TARGET_FILE:lu_protocol_test>
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 endif()

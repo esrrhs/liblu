@@ -82,8 +82,12 @@ struct lutcpserver {
 
 struct lutcpclient {
     bool reconnect();
+    void schedule_reconnect();
     lutcplink ltl;
     luselector ls;
+    bool connecting;
+    int reconnect_attempt;
+    uint64_t next_reconnect_ms;
 };
 
 struct lu {
@@ -125,7 +129,7 @@ int on_tcpclient_out(lutcplink *ltl, int &reason);
 int on_tcpclient_close(lutcplink *ltl, int reason);
 
 bool set_socket_nonblocking(socket_t s, bool on);
-bool set_socket_linger(socket_t s, uint32_t lingertime);
+bool set_socket_linger(socket_t s, int lingertime);
 bool set_socket_nodelay(socket_t s, bool isnodelay);
 bool set_socket_keepalive(socket_t s, bool keepalive, int keepidle, int keepinterval, int keepcount);
 void close_socket(socket_t s);
