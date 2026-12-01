@@ -53,6 +53,7 @@ int run_smoke() {
     cfg.ccc = on_conn_close;
     cfg.type = lut_tcpserver;
     cfg.port = 0;
+    cfg.maxconnnum = 32; // keep well below FD_SETSIZE on Windows select
     strcpy(cfg.ip, "127.0.0.1");
 
     lu *l = newlu(&cfg);
@@ -78,6 +79,7 @@ int run_role(const std::string &name) {
 
     if (name == "server") {
         cfg.type = lut_tcpserver;
+        cfg.maxconnnum = 32; // keep well below FD_SETSIZE on Windows select
     } else if (name == "client") {
         cfg.type = lut_tcpclient;
     } else {

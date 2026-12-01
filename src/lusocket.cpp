@@ -92,6 +92,74 @@ void deltcpserver(lutcpserver *lts) {
     safelufree(l, lts);
 }
 
+static bool lu_connect_in_progress(int err) {
+#if defined(_WIN32)
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+    return err == EINPROGRESS;
+#endif
+}
+
+static int lu_socket_error(socket_t s) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, (char *) &err, &len) != 0) {
+        return GET_NET_ERROR;
+    }
+    return err;
+}
+
+static void lu_refresh_local_addr(lutcplink *ltl) {
+    sockaddr_in _local_sockaddr;
+    memset(&_local_sockaddr, 0, sizeof(_local_sockaddr));
+    socklen_t size = sizeof(_local_sockaddr);
+    if (::getsockname(ltl->s, (sockaddr *) &_local_sockaddr, &size) == 0) {
+        strcpy(ltl->ip, inet_ntoa(_local_sockaddr.sin_addr));
+        ltl->port = ntohs(_local_sockaddr.sin_port);
+    }
+}
+
+static uint64_t lu_reconnect_delay_ms(const luconfig *cfg, int attempt) {
+    int min_ms = cfg->reconnect_backoff_min_ms;
+    int max_ms = cfg->reconnect_backoff_max_ms;
+    if (min_ms < 0) {
+        min_ms = 0;
+    }
+    if (max_ms < min_ms) {
+        max_ms = min_ms;
+    }
+    uint64_t delay = (uint64_t) min_ms;
+    for (int i = 1; i < attempt; i++) {
+        if (max_ms > 0 && delay >= (uint64_t) max_ms / 2) {
+            return (uint64_t) max_ms;
+        }
+        delay *= 2;
+    }
+    if (max_ms > 0 && delay > (uint64_t) max_ms) {
+        delay = (uint64_t) max_ms;
+    }
+    return delay;
+}
+
+void lutcpclient::schedule_reconnect() {
+    connecting = false;
+    reconnect_attempt++;
+    uint64_t delay = lu_reconnect_delay_ms(&ltl.l->cfg, reconnect_attempt);
+    next_reconnect_ms = lu_now_ms() + delay;
+    LULOG("schedule tcp client reconnect in %llu ms (attempt %d) %s %u", (unsigned long long) delay, reconnect_attempt, ltl.l->cfg.ip, ltl.l->cfg.port);
+}
+
+static void lu_on_client_connected(lutcpclient *ltc) {
+    lu *l = ltc->ltl.l;
+    ltc->connecting = false;
+    ltc->reconnect_attempt = 0;
+    lu_refresh_local_addr(&ltc->ltl);
+    LULOG("reconnect tcp client ok %s %d", l->cfg.ip, l->cfg.port);
+    if (l->cfg.cco) {
+        l->cfg.cco(l, ltc->ltl.index, ltc->ltl.userdata);
+    }
+}
+
 bool lutcpclient::reconnect() {
     lu *l = ltl.l;
 
@@ -103,51 +171,64 @@ bool lutcpclient::reconnect() {
         ltl.s = LU_INVALID_SOCKET;
     }
 
+    // Drop leftover half-packets and unsent data so they are not carried onto the new connection.
+    ltl.sendbuff.clear();
+    ltl.recvbuff.clear();
+    connecting = false;
+
     strcpy(ltl.peerip, l->cfg.ip);
     ltl.peerport = l->cfg.port;
 
     socket_t s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (!LU_SOCKET_VALID(s)) {
         LUERR("create socket error %s:%u", l->cfg.ip, l->cfg.port);
+        schedule_reconnect();
         return false;
     }
     ltl.s = s;
+
+    ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *) &l->cfg.socket_recvbuff, sizeof(int));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *) &l->cfg.socket_sendbuff, sizeof(int));
+    // Always set nonblocking before connect so a failed handshake cannot stall the tick loop.
+    if (!set_socket_nonblocking(s, true)) {
+        LUERR("set nonblocking socket error %s:%u", l->cfg.ip, l->cfg.port);
+        close_socket(ltl.s);
+        ltl.s = LU_INVALID_SOCKET;
+        schedule_reconnect();
+        return false;
+    }
+    set_socket_nodelay(s, l->cfg.isnodelay);
+    set_socket_keepalive(s, l->cfg.iskeepalive, l->cfg.keepidle, l->cfg.keepinterval, l->cfg.keepcount);
+    set_socket_linger(s, l->cfg.linger);
 
     sockaddr_in _sockaddr;
     memset(&_sockaddr, 0, sizeof(_sockaddr));
     _sockaddr.sin_family = AF_INET;
     _sockaddr.sin_port = htons(l->cfg.port);
     _sockaddr.sin_addr.s_addr = inet_addr(l->cfg.ip);
-    if (::connect(s, (const sockaddr *) &_sockaddr, sizeof(_sockaddr)) != 0) {
-        LUERR("connect error %s:%u", l->cfg.ip, l->cfg.port);
-        close_socket(ltl.s);
-        ltl.s = LU_INVALID_SOCKET;
-        return false;
+
+    int ret = ::connect(s, (const sockaddr *) &_sockaddr, sizeof(_sockaddr));
+    if (ret != 0) {
+        int err = GET_NET_ERROR;
+        if (!lu_connect_in_progress(err)) {
+            LUERR("connect error %s:%u err=%d", l->cfg.ip, l->cfg.port, err);
+            close_socket(ltl.s);
+            ltl.s = LU_INVALID_SOCKET;
+            schedule_reconnect();
+            return false;
+        }
+        connecting = true;
+        LULOG("connect in progress %s %d", l->cfg.ip, l->cfg.port);
+        ls.add(&ltl);
+        return true;
     }
 
-    ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *) &l->cfg.socket_recvbuff, sizeof(int));
-    ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *) &l->cfg.socket_sendbuff, sizeof(int));
-    set_socket_nonblocking(s, l->cfg.isnonblocking);
-    set_socket_nodelay(s, l->cfg.isnodelay);
-    set_socket_keepalive(s, l->cfg.iskeepalive, l->cfg.keepidle, l->cfg.keepinterval, l->cfg.keepcount);
-    set_socket_linger(s, l->cfg.linger);
-
-    sockaddr_in _local_sockaddr;
-    memset(&_local_sockaddr, 0, sizeof(_local_sockaddr));
-    socklen_t size = sizeof(_local_sockaddr);
-    if (::getsockname(s, (sockaddr *) &_local_sockaddr, &size) == 0) {
-        strcpy(ltl.ip, inet_ntoa(_local_sockaddr.sin_addr));
-        ltl.port = ntohs(_local_sockaddr.sin_port);
+    if (!l->cfg.isnonblocking) {
+        set_socket_nonblocking(s, false);
     }
-
-    LULOG("reconnect tcp client ok %s %d", l->cfg.ip, l->cfg.port);
 
     ls.add(&ltl);
-
-    if (l->cfg.cco) {
-        l->cfg.cco(l, ltl.index, ltl.userdata);
-    }
-
+    lu_on_client_connected(this);
     return true;
 }
 
@@ -193,13 +274,18 @@ bool set_socket_nonblocking(socket_t s, bool on) {
 #endif
 }
 
-bool set_socket_linger(socket_t s, uint32_t lingertime) {
+bool set_socket_linger(socket_t s, int lingertime) {
+    // linger <= 0: leave SO_LINGER unset so close() is a graceful FIN, not an abortive RST.
+    if (lingertime <= 0) {
+        return true;
+    }
+
     linger so_linger;
     so_linger.l_onoff = 1;
 #if defined(_WIN32)
     so_linger.l_linger = static_cast<u_short>(lingertime);
 #else
-    so_linger.l_linger = static_cast<int>(lingertime);
+    so_linger.l_linger = lingertime;
 #endif
     return ::setsockopt(s, SOL_SOCKET, SO_LINGER, (const char *) &so_linger, sizeof(so_linger)) == 0;
 }
@@ -283,38 +369,48 @@ int unpack_packet(lu *l, circle_buffer *cb, int connid, luuserdata &userdata) {
     while (1) {
         cb->store();
         if (!cb->read((char *) &head, sizeof(head))) {
+            cb->restore();
             return -1;
         }
 
-        if (head.magic == HEAD_MAGIC) {
-            break;
+        uint32_t pkt_size = ntohl(head.size);
+
+        if (head.magic != HEAD_MAGIC) {
+            // Header was already consumed; restore and advance one byte so resync can byte-align.
+            cb->restore();
+            if (!cb->can_read(1)) {
+                return -1;
+            }
+            cb->skip_read(1);
+            LUERR("unpack_packet from %d wrong head %u remain(%d)", connid, head.magic, (int) cb->size());
+            continue;
         }
 
-        cb->skip_read(1);
-        LUERR("unpack_packet from %d wrong head %u size(%d)", connid, head.magic, (int) cb->size());
-    }
+        if (pkt_size >= l->cfg.maxpacketlen) {
+            LUERR("unpack_packet from %d max size %u limit(%u)", connid, pkt_size, l->cfg.maxpacketlen);
+            cb->restore();
+            if (!cb->can_read(1)) {
+                return -1;
+            }
+            cb->skip_read(1);
+            continue;
+        }
 
-    if (head.size >= l->cfg.maxpacketlen) {
-        LUERR("unpack_packet from %d max size %d size(%d)", connid, (int) head.size, (int) l->cfg.maxpacketlen);
-        cb->restore();
-        cb->skip_read(1);
-        return -1;
-    }
+        if (!cb->read(l->recvpacketbuffer, pkt_size)) {
+            cb->restore();
+            return -1;
+        }
 
-    if (!cb->read(l->recvpacketbuffer, head.size)) {
-        cb->restore();
-        return -1;
-    }
+        if (l->cfg.ccrp) {
+            l->cfg.ccrp(l, connid, l->recvpacketbuffer, pkt_size, userdata);
+        }
 
-    if (l->cfg.ccrp) {
-        l->cfg.ccrp(l, connid, l->recvpacketbuffer, head.size, userdata);
+        return 0;
     }
-
-    return 0;
 }
 
 void ticktcpclient(lutcpclient *ltc) {
-    if (!LU_SOCKET_VALID(ltc->ltl.s)) {
+    if (!LU_SOCKET_VALID(ltc->ltl.s) && lu_now_ms() >= ltc->next_reconnect_ms) {
         ltc->reconnect();
     }
     ltc->ls.select();
@@ -675,7 +771,7 @@ int pack_packet(lu *l, circle_buffer *cb, int connid, const char *buffer, size_t
 
     msgheader head;
     head.magic = HEAD_MAGIC;
-    head.size = (uint32_t) size;
+    head.size = htonl((uint32_t) size);
 
     if (!cb->write((const char *) &head, sizeof(head))) {
         cb->restore();
@@ -719,6 +815,17 @@ int on_tcpclient_err(lutcplink *ltl) {
 }
 
 int on_tcpclient_in(lutcplink *ltl, int &reason) {
+    lutcpclient *ltc = ltl->l->tc;
+    if (ltc && ltc->connecting) {
+        // Completing the handshake is handled on the writable path (SO_ERROR).
+        int err = lu_socket_error(ltl->s);
+        if (err != 0) {
+            reason = err;
+            return -1;
+        }
+        return 0;
+    }
+
     if (ltl->recvbuff.full()) {
         return 0;
     }
@@ -740,6 +847,20 @@ int on_tcpclient_in(lutcplink *ltl, int &reason) {
 }
 
 int on_tcpclient_out(lutcplink *ltl, int &reason) {
+    lutcpclient *ltc = ltl->l->tc;
+    if (ltc && ltc->connecting) {
+        int err = lu_socket_error(ltl->s);
+        if (err != 0) {
+            LUERR("async connect error %s:%u err=%d", ltl->peerip, ltl->peerport, err);
+            reason = err;
+            return -1;
+        }
+        if (!ltl->l->cfg.isnonblocking) {
+            set_socket_nonblocking(ltl->s, false);
+        }
+        lu_on_client_connected(ltc);
+    }
+
     if (ltl->sendbuff.empty()) {
         return 0;
     }
@@ -768,6 +889,14 @@ int on_tcpclient_close(lutcplink *ltl, int reason) {
         l->cfg.ccc(l, ltl->index, ltl->userdata, reason);
     }
 
-    ltc->reconnect();
+    if (LU_SOCKET_VALID(ltl->s)) {
+        close_socket(ltl->s);
+        ltl->s = LU_INVALID_SOCKET;
+    }
+    ltl->sendbuff.clear();
+    ltl->recvbuff.clear();
+    // Do not reconnect here: ticktcpclient will retry after backoff, avoiding a
+    // second attempt in the same tick (close + tick retry) and a tight reconnect loop.
+    ltc->schedule_reconnect();
     return 0;
 }

@@ -7,8 +7,34 @@
 #include <winsock2.h>
 #endif
 
+static bool lu_validate_config(const luconfig *cfg) {
+    const size_t header = sizeof(msgheader);
+    if (cfg->maxpacketlen == 0) {
+        LUERR("maxpacketlen must be greater than 0");
+        return false;
+    }
+    if (cfg->recvbuff < 0 || (size_t) cfg->recvbuff < (size_t) cfg->maxpacketlen + header) {
+        LUERR("recvbuff %d is smaller than maxpacketlen %u + header %zu", cfg->recvbuff, cfg->maxpacketlen, header);
+        return false;
+    }
+    if (cfg->sendbuff < 0 || (size_t) cfg->sendbuff < (size_t) cfg->maxpacketlen + header) {
+        LUERR("sendbuff %d is smaller than maxpacketlen %u + header %zu", cfg->sendbuff, cfg->maxpacketlen, header);
+        return false;
+    }
+#if defined(LU_USE_SELECT)
+    if (cfg->type == lut_tcpserver && cfg->maxconnnum + 1 > FD_SETSIZE) {
+        LUERR("maxconnnum %d plus listen socket exceeds FD_SETSIZE %d", cfg->maxconnnum, FD_SETSIZE);
+        return false;
+    }
+#endif
+    return true;
+}
+
 LU_API lu *newlu(luconfig *cfg) {
     luconfig _cfg = cfg ? *cfg : luconfig();
+    if (!lu_validate_config(&_cfg)) {
+        return 0;
+    }
     lu *pl = (lu *) _cfg.lum(sizeof(lu));
     memset(pl, 0, sizeof(*pl));
     pl->lum = _cfg.lum;
@@ -58,10 +84,14 @@ LU_API void dellu(lu *l) {
 }
 
 LU_API void inilu() {
+    const char *env = getenv("LIBLU_LOG");
+    if (env && env[0] != '\0' && env[0] != '0') {
+        setlulog(1);
+    }
 #if defined(_WIN32)
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        LUERR("WSAStartup error\n");
+        LUERR("WSAStartup error");
     }
 #endif
 }

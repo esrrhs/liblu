@@ -11,3 +11,7 @@ if(LIBLU_USE_GPERFTOOLS)
         message(WARNING "gperftools profiler not found; building test without it")
     endif()
 endif()
+
+add_executable(lu_protocol_test protocol_test.cpp)
+target_link_libraries(lu_protocol_test PRIVATE lu)
+target_include_directories(lu_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
